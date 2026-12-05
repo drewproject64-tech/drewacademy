@@ -5,12 +5,12 @@ from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, FSInputFile, BotCommand, BotCommandScopeChat, BotCommandScopeDefault, MenuButtonCommands
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton, FSInputFile, BufferedInputFile, BotCommand, BotCommandScopeChat, BotCommandScopeDefault, MenuButtonCommands
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest, TelegramNetworkError, TelegramAPIError
 from aiogram import BaseMiddleware
 from uuid import uuid4
 from storage import Storage, DEFAULT_MESSAGE, REVERSE_MESSAGE
-from rotation import MESSAGES, ROTATION_INTERVAL_SECONDS, TESTIMONIAL_IMAGES
+from rotation import MESSAGES, ROTATION_INTERVAL_SECONDS, TESTIMONIAL_IMAGES, SCREENSHOT_ADMIN_URL
 
 logging.basicConfig(level=logging.INFO)
 dp = Dispatcher()
@@ -18,6 +18,7 @@ store = None
 ADMIN_ID = int(os.getenv('ADMIN_ID', '0'))
 composer = {}
 user_locks = {}
+screenshot_file_ids = {}
 
 
 def delivery_lock(user_id):
@@ -74,7 +75,8 @@ def rotation_keyboard(index):
 ADMIN_BUTTON_ACTIONS = {
     'REDIRECT': 'redirect',
     'REVERSE': 'reverse',
-    'Preview All 5 Messages': 'preview',
+    'Preview All 5 Messages': 'preview',  # old keyboards still work
+    'Preview Rotation': 'preview',
     'Users & Stats': 'stats',
 }
 
@@ -88,7 +90,7 @@ def admin_keyboard():
     return ReplyKeyboardMarkup(
         keyboard=[
             [KeyboardButton(text='REDIRECT'), KeyboardButton(text='REVERSE')],
-            [KeyboardButton(text='Preview All 5 Messages')],
+            [KeyboardButton(text='Preview Rotation')],
             [KeyboardButton(text='Users & Stats')],
         ],
         resize_keyboard=True,
@@ -122,8 +124,7 @@ async def start(message: Message):
             # The rotation worker sends the first post once. Do not send a
             # second copy of that post in the /start handler.
             await message.answer(
-                '📈 DREW FX updates are active. Market insights and English '
-                'community-message translations arrive every two hours. '
+                '📈 DREW FX updates are active. New posts arrive every two hours. '
                 'Tap below to explore the community.',
                 reply_markup=community_keyboard())
         else:
@@ -192,6 +193,10 @@ async def admin_response(message, text, edit=False, **kwargs):
 
 async def action(message, name, edit=False, from_keyboard=False):
     if name == 'redirect':
+        batch, count = await dbcall('rotation_source')
+        if batch and not count:
+            await admin_response(message, 'No screenshots are ready. Rotation was not restarted.', edit=edit)
+            return
         composer.pop(message.chat.id, None)
         if edit or from_keyboard:
             # Admin keyboard tap and legacy inline button both start immediately.
@@ -207,7 +212,7 @@ async def action(message, name, edit=False, from_keyboard=False):
                 edit=edit, reply_markup=None)
         else:
             await admin_response(message,
-                'Start or RESTART the five-message DREW FX rotation from message 1? '
+                'Start or RESTART the DREW FX rotation from post 1? '
                 'The admin receives message 1 immediately and all other active '
                 'users are queued immediately. If already running, this restarts '
                 'the schedule for everyone.',
@@ -217,13 +222,16 @@ async def action(message, name, edit=False, from_keyboard=False):
         await dbcall('reverse')
         await admin_response(message, 'Normal mode restored. The two-hour forex rotation is stopped; previously sent posts remain. Manual broadcasts are unaffected.', edit=edit)
     elif name in ('broadcast', 'set_redirect'):
+        if name == 'set_redirect' and (await dbcall('rotation_source'))[0]:
+            await admin_response(message, 'Screenshot rotation does not use a custom first message.', edit=edit)
+            return
         composer[message.chat.id] = name
         await admin_response(message, 'Send the text, photo, video or other single message to use. /cancel to cancel.' +
                              (' It will be broadcast to saved users.' if name == 'broadcast' else ' It will replace the first rotation message after the next REVERSE → REDIRECT. Other rotation posts remain in English.'), edit=edit)
     elif name == 'preview':
         composer.pop(message.chat.id, None)
         if edit:
-            await admin_response(message, 'Sending a private five-message preview to the admin now. Subscriber schedules are unchanged.', edit=True, reply_markup=None)
+            await admin_response(message, 'Sending a private rotation preview to the admin now. Subscriber schedules are unchanged.', edit=True, reply_markup=None)
         await preview_rotation(message)
     elif name == 'stats':
         await admin_response(message, await dbcall('stats'), edit=edit, reply_markup=None)
@@ -328,8 +336,42 @@ async def send_payload(bot, row):
         await bot.send_message(row['user_id'], row['text'])
 
 
-async def send_rotation_payload(bot, row):
-    """Send one English rotation step with a real Telegram inline link."""
+class ScreenshotUnavailable(Exception):
+    """A configured screenshot is unavailable; never substitute a text post."""
+
+
+def screenshot_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text='Message Admin', url=SCREENSHOT_ADMIN_URL),
+        InlineKeyboardButton(text='Ask About Signals', url=SCREENSHOT_ADMIN_URL),
+    ]])
+
+
+async def send_screenshot(bot, user_id, batch, position):
+    key = batch, position
+    file_id = screenshot_file_ids.get(key)
+    if file_id:
+        return await bot.send_photo(chat_id=user_id, photo=file_id,
+                                    reply_markup=screenshot_keyboard())
+    source = await dbcall('rotation_photo', batch, position)
+    if source is None:
+        raise ScreenshotUnavailable(f'Missing rotation screenshot at position {position}')
+    filename, payload = source
+    message = await bot.send_photo(chat_id=user_id,
+                                   photo=BufferedInputFile(payload, filename=filename),
+                                   reply_markup=screenshot_keyboard())
+    if message.photo:
+        screenshot_file_ids[key] = message.photo[-1].file_id
+    return message
+
+
+async def send_rotation_payload(bot, row, source=None):
+    """Configured screenshot batches send only photos, with no text fallback."""
+    batch, count = source if source is not None else await dbcall('rotation_source')
+    if batch:
+        if not count:
+            raise ScreenshotUnavailable('No screenshots in the active rotation batch')
+        return await send_screenshot(bot, row['user_id'], batch, row['step'] % count)
     step = row['step']
     text, _label, _url = MESSAGES[step]
     if step == 0:
@@ -362,23 +404,37 @@ async def send_rotation_payload(bot, row):
 
 async def preview_rotation(message):
     """Admin-only diagnostic preview; does not mutate anyone's schedule."""
-    await message.answer('🔎 ADMIN PREVIEW: 5 rotation messages follow. '
+    source = await dbcall('rotation_source')
+    _batch, count = source
+    if not count:
+        await message.answer('No screenshots are ready to preview.')
+        return
+    await message.answer(f'🔎 ADMIN PREVIEW: {count} rotation posts follow. '
                          'This preview is private and does not restart the campaign.')
     succeeded = 0
-    for step in range(len(MESSAGES)):
+    for step in range(count):
+        row = {'user_id': ADMIN_ID, 'step': step}
+        if _batch and step:
+            await asyncio.sleep(1)
         try:
-            await send_rotation_payload(message.bot, {'user_id': ADMIN_ID, 'step': step})
-        except TelegramRetryAfter as error:
+            try:
+                await send_rotation_payload(message.bot, row, source)
+            except TelegramRetryAfter as error:
+                if not _batch or error.retry_after > 60:
+                    raise
+                await asyncio.sleep(error.retry_after + 1)
+                await send_rotation_payload(message.bot, row, source)
+        except TelegramRetryAfter:
             await message.answer(f'⚠️ Preview step {step + 1} rate-limited. '
                                  f'Retry the preview later.')
             break
-        except TelegramAPIError as error:
+        except (TelegramAPIError, ScreenshotUnavailable) as error:
             logging.exception('Admin preview failed for stage %s', step)
             await message.answer(f'⚠️ Preview step {step + 1} failed: '
                                  f'{type(error).__name__}. Check Render logs.')
         else:
             succeeded += 1
-    await message.answer(f'Preview complete: {succeeded}/{len(MESSAGES)} messages sent. '
+    await message.answer(f'Preview complete: {succeeded}/{count} messages sent. '
                          'Subscriber schedules were not changed.')
 
 
@@ -401,7 +457,7 @@ async def deliver_rotation_row(bot, row):
             logging.warning('Rotation recipient blocked bot: campaign=%s step=%s',
                             row['campaign'], row['step'])
             return 'blocked by Telegram'
-        except TelegramBadRequest as error:
+        except (TelegramBadRequest, ScreenshotUnavailable) as error:
             logging.warning('Rotation permanent failure: campaign=%s step=%s error=%s',
                             row['campaign'], row['step'], type(error).__name__)
             await dbcall('finish_rotation', row['campaign'], row['user_id'],

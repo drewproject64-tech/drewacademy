@@ -11,6 +11,7 @@ REVERSE_MESSAGE = '{name}, DON’T MISS OUT AGAIN! 🔥\n\nThe DREW FX community
 
 def schema(postgres=False):
     identity = 'BIGSERIAL PRIMARY KEY' if postgres else 'INTEGER PRIMARY KEY AUTOINCREMENT'
+    binary = 'BYTEA' if postgres else 'BLOB'
     return [
         '''CREATE TABLE IF NOT EXISTS users (
         id BIGINT PRIMARY KEY, username TEXT, first_name TEXT, last_name TEXT,
@@ -27,6 +28,10 @@ def schema(postgres=False):
         step INTEGER NOT NULL DEFAULT 0, due_at BIGINT NOT NULL,
         status TEXT NOT NULL DEFAULT 'pending')''',
         'CREATE INDEX IF NOT EXISTS rotations_due_idx ON rotations(status,due_at)',
+        f'''CREATE TABLE IF NOT EXISTS rotation_screenshots (
+        batch TEXT NOT NULL, position INTEGER NOT NULL CHECK(position >= 0),
+        filename TEXT NOT NULL, payload {binary} NOT NULL,
+        PRIMARY KEY(batch,position))''',
     ]
 
 
@@ -142,7 +147,7 @@ class Storage:
         now = int(time.time() if now is None else now)
         with self.transaction():
             campaign = self.get('rotation_campaign')
-            if self.get('mode') != 'redirect' or not campaign:
+            if self.get('mode') != 'redirect' or not campaign or not self.rotation_source()[1]:
                 return None
             row = self.execute("""SELECT r.user_id,r.campaign,r.step,r.due_at,u.first_name
                 FROM rotations r JOIN users u ON u.id=r.user_id
@@ -231,23 +236,40 @@ class Storage:
                 RETURNING user_id""", (campaign,user,campaign,user)).fetchone()
             return row is not None
 
+    def rotation_source(self):
+        """A batch becomes visible only after its full upload is verified."""
+        from rotation import ROTATION_COUNT
+        batch = self.get('rotation_screenshot_batch')
+        if not batch:
+            return None, ROTATION_COUNT
+        count = self.execute(
+            'SELECT COUNT(*) AS n FROM rotation_screenshots WHERE batch=?',
+            (batch,)).fetchone()['n']
+        return batch, count
+
+    def rotation_photo(self, batch, position):
+        row = self.execute(
+            'SELECT filename,payload FROM rotation_screenshots WHERE batch=? AND position=?',
+            (batch, position)).fetchone()
+        return (row['filename'], bytes(row['payload'])) if row else None
+
     def recover_deliveries(self):
         # On restart, an uncertain rotation send is skipped instead of repeated.
         # This provides at-most-once attempts for a rotation step across rollouts.
         import time
-        from rotation import ROTATION_COUNT, ROTATION_INTERVAL_SECONDS
+        from rotation import ROTATION_INTERVAL_SECONDS
         with self.transaction():
             self.execute("UPDATE deliveries SET status='pending' WHERE status='sending'")
             self.execute("""UPDATE rotations SET step=MOD(step+1, ?),
                 due_at=?,status='pending' WHERE status='sending'""",
-                (ROTATION_COUNT, int(time.time()) + ROTATION_INTERVAL_SECONDS))
+                (max(1, self.rotation_source()[1]), int(time.time()) + ROTATION_INTERVAL_SECONDS))
 
     def next_rotation(self, now=None):
         import time
         now = int(time.time() if now is None else now)
         with self.transaction():
             campaign = self.get('rotation_campaign')
-            if self.get('mode') != 'redirect' or not campaign:
+            if self.get('mode') != 'redirect' or not campaign or not self.rotation_source()[1]:
                 return None
             row = self.execute("""SELECT r.user_id,r.campaign,r.step,r.due_at,u.first_name
                 FROM rotations r JOIN users u ON u.id=r.user_id
@@ -260,7 +282,8 @@ class Storage:
         import time
         now = int(time.time() if now is None else now)
         with self.transaction():
-            if self.get('mode') != 'redirect' or self.get('rotation_campaign') != str(campaign):
+            if (self.get('mode') != 'redirect' or self.get('rotation_campaign') != str(campaign)
+                    or not self.rotation_source()[1]):
                 return False
             row = self.execute("""UPDATE rotations SET status='sending'
                 WHERE campaign=? AND user_id=? AND step=? AND status='pending' AND due_at<=?
@@ -270,13 +293,13 @@ class Storage:
 
     def finish_rotation(self, campaign, user_id, step, status, delay=0, now=None):
         import time
-        from rotation import ROTATION_COUNT, ROTATION_INTERVAL_SECONDS
+        from rotation import ROTATION_INTERVAL_SECONDS
         now = int(time.time() if now is None else now)
         with self.transaction():
             if status == 'sent':
                 self.execute("""UPDATE rotations SET step=?,due_at=?,status='pending'
                     WHERE user_id=? AND campaign=? AND step=? AND status='sending'""",
-                    ((step+1)%ROTATION_COUNT, now+ROTATION_INTERVAL_SECONDS, user_id, campaign, step))
+                    ((step+1) % max(1, self.rotation_source()[1]), now+ROTATION_INTERVAL_SECONDS, user_id, campaign, step))
             elif status == 'pending':
                 self.execute("""UPDATE rotations SET due_at=?,status='pending'
                     WHERE user_id=? AND campaign=? AND step=? AND status='sending'""",

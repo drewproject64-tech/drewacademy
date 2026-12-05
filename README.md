@@ -5,7 +5,7 @@ Set `BOT_TOKEN`, `ADMIN_ID` (numeric Telegram ID), and `DATABASE_URL` in Render'
 
 ## Administrator menu
 
-Only `ADMIN_ID` in a private chat can use admin controls. `/admin` or an admin `/start` displays a **persistent Telegram reply keyboard beneath the message input** with exactly four buttons in three rows: **REDIRECT | REVERSE**, **Preview All 5 Messages**, **Users & Stats**. This replaces the old inline panel; previous inline buttons are cleared when the admin next uses `/admin`. Reply-keyboard persistence is requested from the Telegram client, which may still allow collapsing it. Subscribers never receive this admin keyboard.
+Only `ADMIN_ID` in a private chat can use admin controls. `/admin` or an admin `/start` displays a **persistent Telegram reply keyboard beneath the message input** with exactly four buttons in three rows: **REDIRECT | REVERSE**, **Preview Rotation**, **Users & Stats**. This replaces the old inline panel; previous inline buttons are cleared when the admin next uses `/admin`. Reply-keyboard persistence is requested from the Telegram client, which may still allow collapsing it. Subscribers never receive this admin keyboard.
 
 Additional admin actions remain available through private commands `/broadcast` (manual broadcast), `/editredirect` (custom first rotation message), `/cancel` and `/send MESSAGE`. A one-off inline confirmation is retained for manual broadcasts and the typed `/redirect` command.
 
@@ -14,7 +14,7 @@ The admin actions are:
 - **Users & Stats**: total users, active/inactive users, new today (UTC), mode, counts by scheduled rotation stage, rotation failures and blocked users, plus separate manual-broadcast delivery counts. Totals include the administrator if they have interacted.
 - **Broadcast Message / Offer**: compose one text, photo, video or other copyable message. A preview and **Send broadcast** button appear; nothing is queued until confirmed. `/send MESSAGE` uses the same confirmation. Ordinary admin messages never broadcast. Confirmation is consumed once.
 - **Edit Redirect Message**: saves a custom source message for the next activation. Keep the preview in the admin chat available for copying. If redirect is enabled, choose REVERSE then REDIRECT to apply an edited message.
-- **Preview All 5 Messages**: privately sends all five messages, including real testimonial images, English captions, and the exact inline buttons, to the administrator immediately. Does not alter the subscriber database, campaign status, or rotation timing. Admin command: `/preview`.
+- **Preview Rotation**: privately sends all five messages, including real testimonial images, English captions, and the exact inline buttons, to the administrator immediately. Does not alter the subscriber database, campaign status, or rotation timing. Admin command: `/preview`.
 - **REDIRECT**: one bottom-keyboard tap starts **or restarts** the five-stage sequence from message 1 for active saved subscribers **including the admin**. The admin receives message 1 directly in the callback, while the persistent worker starts delivering message 1 to other subscribers immediately. Each following message arrives **two hours after the preceding successful send** for that subscriber. After the fifth, the sequence repeats until REVERSE. Tapping REDIRECT again intentionally restarts the entire rotation (and may result in a second message 1), so use it only when you want to restart. New /start users join at stage one. A custom first message saved earlier is copied as stage one; otherwise the built-in introduction and community button are used. The `/redirect` text command asks for confirmation before restarting.
 - **REVERSE**: stops the rotation, cancels remaining queued posts, and restores the original normal /start response. Custom broadcasts continue. Already delivered messages cannot be recalled; a currently in-flight send may complete.
 - **Cancel**: closes the composer and invalidates its current broadcast preview.
@@ -50,3 +50,19 @@ DB operations run off the Telegram event loop; temporary connection failures rec
 ## Verification
 
 `python -m unittest -v test_storage.py test_bot.py`
+
+## Screenshot-only rotation
+
+Screenshot batches are stored in the private bot database, not GitHub. Upload an
+entire batch to `rotation_screenshots` under a new batch name, with contiguous
+zero-based positions. Verify every image and the complete count before setting
+`settings.rotation_screenshot_batch` to that batch name. Batch activation changes
+only the posts, not the subscriber list or the two-hour schedule. Previously
+queued steps are interpreted against the new batch. Use REDIRECT only if you
+intend to restart the sequence from the first screenshot for everyone.
+
+When a batch is selected, rotation sends one photo per post, with no caption and
+two inline buttons that both open @DrewFxx. The old custom first post and old
+testimonial/text posts are not used in screenshot mode. An empty configured
+batch does not send anything. Preview Rotation sends the actual photo sequence
+privately to the admin without restarting it. Manual broadcasts remain separate.

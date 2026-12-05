@@ -10,6 +10,7 @@ TESTIMONIAL_IMAGES = {
 }
 
 ADMIN_URL = "https://t.me/drewFxx?text=SIGNALS"
+SCREENSHOT_ADMIN_URL = 'https://t.me/DrewFxx'
 COMMUNITY_URL = "https://t.me/DrewFXHub"
 
 MESSAGES = (

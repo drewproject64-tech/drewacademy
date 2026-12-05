@@ -92,7 +92,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             [[b.text for b in row] for row in keyboard.keyboard],
             [['REDIRECT', 'REVERSE'],
-             ['Preview All 5 Messages'],
+             ['Preview Rotation'],
              ['Users & Stats']])
         self.assertTrue(keyboard.is_persistent)
         self.assertTrue(keyboard.resize_keyboard)
@@ -204,6 +204,40 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.send_message.await_count, 2)
         self.assertEqual(api.send_message.await_args.args[0], 99)
         self.assertEqual(bot.store.next_rotation()['step'], 0)
+
+    async def test_screenshot_rotation_is_caption_free_with_two_admin_buttons(self):
+        bot.screenshot_file_ids.clear()
+        with bot.store.transaction():
+            for i in range(20):
+                bot.store.execute('INSERT INTO rotation_screenshots VALUES (?,?,?,?)',
+                                  ('test-batch', i, f'{i}.jpg', b'fixture'))
+            bot.store.set('rotation_screenshot_batch', 'test-batch')
+            bot.store.set('redirect_chat', '99')
+            bot.store.set('redirect_message', '123')
+        photo_result = SimpleNamespace(photo=[SimpleNamespace(file_id='photo-0')])
+        api = SimpleNamespace(send_photo=AsyncMock(return_value=photo_result),
+                              send_message=AsyncMock(), copy_message=AsyncMock())
+        await bot.send_rotation_payload(api, {'user_id': 1, 'step': 0})
+        args = api.send_photo.await_args.kwargs
+        self.assertNotIn('caption', args)
+        self.assertEqual(args['photo'].filename, '0.jpg')
+        buttons = [button for row in args['reply_markup'].inline_keyboard for button in row]
+        self.assertEqual([button.url for button in buttons], ['https://t.me/DrewFxx'] * 2)
+        await bot.send_rotation_payload(api, {'user_id': 2, 'step': 0})
+        self.assertEqual(api.send_photo.await_args.kwargs['photo'], 'photo-0')
+        api.send_message.assert_not_awaited()
+        api.copy_message.assert_not_awaited()
+
+    async def test_missing_screenshot_never_sends_legacy_text(self):
+        with bot.store.transaction():
+            bot.store.execute('INSERT INTO rotation_screenshots VALUES (?,?,?,?)',
+                              ('incomplete', 1, '1.jpg', b'fixture'))
+            bot.store.set('rotation_screenshot_batch', 'incomplete')
+        api = SimpleNamespace(send_photo=AsyncMock(), send_message=AsyncMock())
+        with self.assertRaises(bot.ScreenshotUnavailable):
+            await bot.send_rotation_payload(api, {'user_id': 1, 'step': 0})
+        api.send_photo.assert_not_awaited()
+        api.send_message.assert_not_awaited()
 
     async def test_admin_preview_five_messages_does_not_change_schedules(self):
         from rotation import MESSAGES
