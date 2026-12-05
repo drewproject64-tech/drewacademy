@@ -62,7 +62,7 @@ queued steps are interpreted against the new batch. Use REDIRECT only if you
 intend to restart the sequence from the first screenshot for everyone.
 
 When a batch is selected, rotation sends one photo per post, with no caption and
-two inline buttons that both open @DrewFxx. The old custom first post and old
+two inline buttons: Message Admin opens @DrewFxx, and Join Channel opens @DrewFXHub. The old custom first post and old
 testimonial/text posts are not used in screenshot mode. An empty configured
 batch does not send anything. Preview Rotation sends the actual photo sequence
 privately to the admin without restarting it. Manual broadcasts remain separate.

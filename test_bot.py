@@ -205,7 +205,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(api.send_message.await_args.args[0], 99)
         self.assertEqual(bot.store.next_rotation()['step'], 0)
 
-    async def test_screenshot_rotation_is_caption_free_with_two_admin_buttons(self):
+    async def test_screenshot_rotation_is_caption_free_with_admin_and_channel_buttons(self):
         bot.screenshot_file_ids.clear()
         with bot.store.transaction():
             for i in range(20):
@@ -222,7 +222,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('caption', args)
         self.assertEqual(args['photo'].filename, '0.jpg')
         buttons = [button for row in args['reply_markup'].inline_keyboard for button in row]
-        self.assertEqual([button.url for button in buttons], ['https://t.me/DrewFxx'] * 2)
+        self.assertEqual([button.text for button in buttons], ['Message Admin', 'Join Channel'])
+        self.assertEqual([button.url for button in buttons], ['https://t.me/DrewFxx', 'https://t.me/DrewFXHub'])
         await bot.send_rotation_payload(api, {'user_id': 2, 'step': 0})
         self.assertEqual(api.send_photo.await_args.kwargs['photo'], 'photo-0')
         api.send_message.assert_not_awaited()

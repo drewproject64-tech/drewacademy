@@ -10,7 +10,7 @@ from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, Teleg
 from aiogram import BaseMiddleware
 from uuid import uuid4
 from storage import Storage, DEFAULT_MESSAGE, REVERSE_MESSAGE
-from rotation import MESSAGES, ROTATION_INTERVAL_SECONDS, TESTIMONIAL_IMAGES, SCREENSHOT_ADMIN_URL
+from rotation import MESSAGES, ROTATION_INTERVAL_SECONDS, TESTIMONIAL_IMAGES, SCREENSHOT_ADMIN_URL, COMMUNITY_URL
 
 logging.basicConfig(level=logging.INFO)
 dp = Dispatcher()
@@ -343,7 +343,7 @@ class ScreenshotUnavailable(Exception):
 def screenshot_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text='Message Admin', url=SCREENSHOT_ADMIN_URL),
-        InlineKeyboardButton(text='Ask About Signals', url=SCREENSHOT_ADMIN_URL),
+        InlineKeyboardButton(text='Join Channel', url=COMMUNITY_URL),
     ]])
 
 
