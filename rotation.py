@@ -1,5 +1,5 @@
 """DREW FX rotation: English captions accompanying supplied screenshots."""
-ROTATION_INTERVAL_SECONDS = 2 * 60 * 60
+ROTATION_INTERVAL_SECONDS = 60 * 60
 ROTATION_COUNT = 5
 # Actual GitHub testimonial screenshots, in the same order as the translated captions.
 # Original Spanish pixels stay unchanged; the Telegram photo captions are English.

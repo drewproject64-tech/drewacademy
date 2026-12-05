@@ -124,7 +124,7 @@ async def start(message: Message):
             # The rotation worker sends the first post once. Do not send a
             # second copy of that post in the /start handler.
             await message.answer(
-                '📈 DREW FX updates are active. New posts arrive every two hours. '
+                '📈 DREW FX updates are active. New posts arrive every one hour. '
                 'Tap below to explore the community.',
                 reply_markup=community_keyboard())
         else:
@@ -208,7 +208,7 @@ async def action(message, name, edit=False, from_keyboard=False):
                 f'✅ Rotation #{campaign} started at message 1. '
                 f'Admin first-message delivery: {first_result}. '
                 'Active subscribers are queued now; remaining stages follow '
-                'at two-hour intervals. REVERSE stops the rotation.',
+                'at one-hour intervals. REVERSE stops the rotation.',
                 edit=edit, reply_markup=None)
         else:
             await admin_response(message,
@@ -220,7 +220,7 @@ async def action(message, name, edit=False, from_keyboard=False):
     elif name == 'reverse':
         composer.pop(message.chat.id, None)
         await dbcall('reverse')
-        await admin_response(message, 'Normal mode restored. The two-hour forex rotation is stopped; previously sent posts remain. Manual broadcasts are unaffected.', edit=edit)
+        await admin_response(message, 'Normal mode restored. The one-hour forex rotation is stopped; previously sent posts remain. Manual broadcasts are unaffected.', edit=edit)
     elif name in ('broadcast', 'set_redirect'):
         if name == 'set_redirect' and (await dbcall('rotation_source'))[0]:
             await admin_response(message, 'Screenshot rotation does not use a custom first message.', edit=edit)
@@ -257,7 +257,7 @@ async def callback(query: CallbackQuery):
         await admin_response(query.message,
             f'✅ Rotation #{campaign} started at message 1. '
             f'Admin first-message delivery: {first_result}. '
-            'Active users are queued now; subsequent stages are two hours apart.',
+            'Active users are queued now; subsequent stages are one hour apart.',
             edit=True, reply_markup=None)
     elif query.data and query.data.startswith('send_draft:'):
         campaign = await dbcall('confirm_draft', query.data.split(':', 1)[1], ADMIN_ID)
@@ -487,7 +487,7 @@ async def deliver_admin_first(bot):
 
 
 async def rotation_worker(bot):
-    """Independent persistent per-user scheduler, 2 hours between deliveries."""
+    """Independent persistent per-user scheduler, 1 hour between deliveries."""
     while True:
         try:
             row = await dbcall('next_rotation')

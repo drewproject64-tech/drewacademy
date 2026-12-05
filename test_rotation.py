@@ -16,7 +16,7 @@ class RotationStorageTests(unittest.TestCase):
         self.s.close()
         self.folder.cleanup()
 
-    def test_five_stage_cycle_every_two_hours(self):
+    def test_five_stage_cycle_every_hour(self):
         self.s.started(user(1))
         campaign = self.s.enable_redirect(admin_id=99)
         now = int(time.time()) + 5
@@ -33,7 +33,8 @@ class RotationStorageTests(unittest.TestCase):
         self.assertEqual(self.s.next_rotation(now=now)['step'], 0)
         self.assertEqual(self.s.enable_redirect(99), campaign)
 
-    def test_screenshot_batch_wraps_after_twenty_posts(self):
+    def test_screenshot_batch_wraps_after_twenty_hourly_posts(self):
+        self.assertEqual(ROTATION_INTERVAL_SECONDS, 3600)
         self.s.started(user(1))
         campaign = self.s.enable_redirect(99)
         with self.s.transaction():

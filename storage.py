@@ -356,7 +356,7 @@ class Storage:
             stage_text = ', '.join(f'{stage}: {count}' for stage, count in sorted(stage_counts.items())) or 'none'
             return (f"Total users: {row['total']}\nActive users: {row['active']}\nInactive users: {row['total']-row['active']}"
                     f"\nNew today (UTC): {today}\nMode: {self.get('mode','normal')}"
-                    f"\nRotation subscribers: {rotations}\nRotation interval: 2 hours"
+                    f"\nRotation subscribers: {rotations}\nRotation interval: 1 hour"
                     f"\nNext stage counts: {stage_text}"
                     f"\nRotation failed: {rotation_counts['failed']}"
                     f"\nRotation blocked: {rotation_counts['blocked']}\n"
