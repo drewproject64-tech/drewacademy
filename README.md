@@ -66,3 +66,14 @@ two inline buttons: Message Admin opens @DrewFxx, and Join Channel opens @DrewFX
 testimonial/text posts are not used in screenshot mode. An empty configured
 batch does not send anything. Preview Rotation sends the actual photo sequence
 privately to the admin without restarting it. Manual broadcasts remain separate.
+
+Screenshot mode runs once per subscriber. The final image is the CTA; after
+its delivery the recipient's rotation is completed without sending post 1 again.
+Subsequent /start calls do not repeat a completed sequence. An explicit REDIRECT
+starts a new sequence. Deploying never starts a paused broadcast.
+
+The worker waits for the next due post or incoming work rather than constantly
+polling Neon. Idle workers use one shared 25-minute maintenance wake. The
+exclusive database lease is released on orderly shutdown; after a crash it may
+take up to 30 minutes to expire. If rolling back to a version with only the old
+advisory lock, stop the new worker before starting the old one.

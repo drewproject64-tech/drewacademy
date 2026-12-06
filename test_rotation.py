@@ -33,7 +33,7 @@ class RotationStorageTests(unittest.TestCase):
         self.assertEqual(self.s.next_rotation(now=now)['step'], 0)
         self.assertEqual(self.s.enable_redirect(99), campaign)
 
-    def test_screenshot_batch_wraps_after_twenty_hourly_posts(self):
+    def test_screenshot_batch_ends_after_21_hourly_posts(self):
         self.assertEqual(ROTATION_INTERVAL_SECONDS, 3600)
         self.s.started(user(1))
         campaign = self.s.enable_redirect(99)
@@ -41,17 +41,32 @@ class RotationStorageTests(unittest.TestCase):
             self.s.set('rotation_screenshot_batch', 'test-batch')
             self.assertIsNone(self.s.next_rotation())
             self.assertFalse(self.s.claim_rotation(campaign, 1, 0))
-            for i in range(20):
+            for i in range(21):
                 self.s.execute('INSERT INTO rotation_screenshots VALUES (?,?,?,?)',
                                ('test-batch', i, f'{i}.jpg', b'fixture'))
         now = int(time.time()) + 5
-        for step in range(20):
+        for step in range(21):
             self.assertEqual(self.s.next_rotation(now=now)['step'], step)
             self.assertTrue(self.s.claim_rotation(campaign, 1, step, now=now))
             self.s.finish_rotation(campaign, 1, step, 'sent', now=now)
             self.assertIsNone(self.s.next_rotation(now=now + ROTATION_INTERVAL_SECONDS - 1))
             now += ROTATION_INTERVAL_SECONDS
-        self.assertEqual(self.s.next_rotation(now=now)['step'], 0)
+        self.assertIsNone(self.s.next_rotation(now=now))
+        self.assertEqual(self.s.execute("SELECT status FROM rotations WHERE user_id=1").fetchone()['status'],
+                         'completed')
+
+    def test_uncertain_final_cta_is_not_replayed_or_wrapped(self):
+        self.s.started(user(1))
+        self.s.set('rotation_screenshot_batch', 'cta-batch')
+        with self.s.transaction():
+            self.s.execute('INSERT INTO rotation_screenshots VALUES (?,?,?,?)',
+                           ('cta-batch', 0, 'cta.jpg', b'fixture'))
+        campaign = self.s.enable_redirect(99)
+        self.assertTrue(self.s.claim_rotation(campaign, 1, 0))
+        self.s.recover_deliveries()
+        self.assertIsNone(self.s.next_rotation(include_future=True))
+        self.assertEqual(self.s.execute("SELECT status FROM rotations WHERE user_id=1").fetchone()['status'],
+                         'completed')
 
     def test_reverse_stops_rotation_but_preserves_custom_broadcast(self):
         self.s.started(user(1))

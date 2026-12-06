@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import time
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
@@ -9,7 +10,7 @@ from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKe
 from aiogram.exceptions import TelegramRetryAfter, TelegramForbiddenError, TelegramBadRequest, TelegramNetworkError, TelegramAPIError
 from aiogram import BaseMiddleware
 from uuid import uuid4
-from storage import Storage, DEFAULT_MESSAGE, REVERSE_MESSAGE
+from storage import LeaseLost, Storage, DEFAULT_MESSAGE, REVERSE_MESSAGE
 from rotation import MESSAGES, ROTATION_INTERVAL_SECONDS, TESTIMONIAL_IMAGES, SCREENSHOT_ADMIN_URL, COMMUNITY_URL
 
 logging.basicConfig(level=logging.INFO)
@@ -19,6 +20,27 @@ ADMIN_ID = int(os.getenv('ADMIN_ID', '0'))
 composer = {}
 user_locks = {}
 screenshot_file_ids = {}
+rotation_wake = None
+manual_wake = None
+lease_deadline = None
+lease_refresh = None
+update_tasks = set()
+IDLE_RECHECK = 25 * 60
+LEASE_TTL = 30 * 60
+
+
+async def require_live_lease(make_request, bot, method):
+    # Refuse fresh Telegram requests if the confirmed ownership window closed.
+    if lease_deadline is not None and time.monotonic() >= lease_deadline:
+        raise LeaseLost('Worker lease expired before Telegram request')
+    return await make_request(bot, method)
+
+
+async def wait_for_work(event, timeout):
+    try:
+        await asyncio.wait_for(event.wait(), timeout)
+    except asyncio.TimeoutError:
+        pass
 
 
 def delivery_lock(user_id):
@@ -30,19 +52,29 @@ async def dbcall(method, *args):
     def run():
         with store.transaction():
             return getattr(store, method)(*args)
-    return await asyncio.to_thread(run)
+    result = await asyncio.to_thread(run)
+    if method in {'started', 'enable_redirect', 'reverse', 'deactivate', 'set'} and rotation_wake:
+        rotation_wake.set()
+    if method in {'campaign', 'confirm_draft', 'deactivate', 'reverse'} and manual_wake:
+        manual_wake.set()
+    return result
 
 
 class DeduplicateUpdates(BaseMiddleware):
     async def __call__(self, handler, event, data):
-        if not await dbcall('claim_update', event.update_id):
-            logging.info('Ignored replayed Telegram update %s', event.update_id)
-            return
+        task = asyncio.current_task()
+        update_tasks.add(task)
         try:
-            return await handler(event, data)
-        except Exception:
-            await dbcall('release_update', event.update_id)
-            raise
+            if not await dbcall('claim_update', event.update_id):
+                logging.info('Ignored replayed Telegram update %s', event.update_id)
+                return
+            try:
+                return await handler(event, data)
+            except Exception:
+                await dbcall('release_update', event.update_id)
+                raise
+        finally:
+            update_tasks.discard(task)
 
 
 class TrackUsers(BaseMiddleware):
@@ -490,12 +522,20 @@ async def rotation_worker(bot):
     """Independent persistent per-user scheduler, 1 hour between deliveries."""
     while True:
         try:
-            row = await dbcall('next_rotation')
-            if not row:
-                await asyncio.sleep(0.5)
+            if rotation_wake is not None:
+                rotation_wake.clear()
+            row = await dbcall('next_rotation', None, True)
+            delay = row['due_at'] - time.time() if row else None
+            if delay is None or delay > 0:
+                if rotation_wake is None:
+                    await asyncio.sleep(min(delay, 0.5) if delay is not None else 0.5)
+                else:
+                    await wait_for_work(rotation_wake, delay)
                 continue
             await deliver_rotation_row(bot, row)
             await asyncio.sleep(0.1)
+        except LeaseLost:
+            raise
         except Exception:
             logging.exception('Rotation worker error')
             await asyncio.sleep(5)
@@ -504,9 +544,14 @@ async def rotation_worker(bot):
 async def worker(bot):
     while True:
         try:
+            if manual_wake is not None:
+                manual_wake.clear()
             row = await dbcall('next_delivery')
             if not row:
-                await asyncio.sleep(1)
+                if manual_wake is None:
+                    await asyncio.sleep(1)
+                else:
+                    await manual_wake.wait()
                 continue
             async with delivery_lock(row['user_id']):
                 if not await dbcall('claim_delivery', row['id'], row['user_id']):
@@ -527,6 +572,8 @@ async def worker(bot):
                 else:
                     await dbcall('finish', row['id'], row['user_id'], 'sent')
             await asyncio.sleep(0.1)
+        except LeaseLost:
+            raise
         except Exception:
             # An uncertain send/commit remains 'sending' for restart recovery,
             # rather than repeatedly sending the same post in a tight loop.
@@ -559,15 +606,47 @@ async def acquire_worker_lease(database_url, stop_event):
         raise
 
 
-async def watch_lease(conn):
-    # Exit on a lost lease instead of allowing two independent pollers.
+async def acquire_durable_lease(owner, stop_event):
+    global lease_deadline, lease_refresh
+    while not stop_event.is_set():
+        began = time.monotonic()
+        if await dbcall('acquire_lease', owner, LEASE_TTL):
+            # Infer a conservative local deadline from when the request started.
+            lease_deadline = began + LEASE_TTL - 5
+            lease_refresh = began + IDLE_RECHECK
+            store.lease_owner = owner
+            logging.info('Exclusive durable worker lease acquired.')
+            return
+        await wait_for_work(stop_event, 10)
+    raise asyncio.CancelledError
+
+
+async def watch_lease(owner):
+    global lease_deadline, lease_refresh
     while True:
-        await asyncio.sleep(5)
-        await conn.execute('SELECT 1')
+        await asyncio.sleep(max(0, lease_refresh - time.monotonic()))
+        began = time.monotonic()
+        try:
+            if not await dbcall('renew_lease', owner, LEASE_TTL):
+                raise LeaseLost('Unable to renew exclusive worker lease')
+        except LeaseLost:
+            raise
+        except Exception:
+            if time.monotonic() + 10 >= lease_deadline:
+                raise
+            logging.warning('Worker lease refresh failed; retrying in 10 seconds.')
+            lease_refresh = time.monotonic() + 10
+        else:
+            lease_deadline = began + LEASE_TTL - 5
+            lease_refresh = began + IDLE_RECHECK
+            # A shared maintenance wake catches out-of-process changes without
+            # giving the two queues separate idle database polling clocks.
+            rotation_wake.set()
+            manual_wake.set()
 
 
 async def main():
-    global store
+    global store, rotation_wake, manual_wake
     token = os.getenv('BOT_TOKEN')
     if not token or ADMIN_ID <= 0:
         raise RuntimeError('Set BOT_TOKEN and ADMIN_ID (your numeric Telegram user ID)')
@@ -586,6 +665,7 @@ async def main():
         if not path.is_file():
             logging.error('Rotation step %s will use text fallback: missing %s', step, path)
     bot = Bot(token=token)
+    bot.session.middleware(require_live_lease)
     await bot.set_my_commands([BotCommand(command='start', description='Open Drew FX'),
                                BotCommand(command='help', description='Help'),
                                BotCommand(command='stop', description='Stop broadcasts')], scope=BotCommandScopeDefault())
@@ -602,25 +682,56 @@ async def main():
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, stop_event.set)
-    lease = await acquire_worker_lease(database_url, stop_event)
-    await dbcall('recover_deliveries')
-    task = asyncio.create_task(worker(bot))
-    rotation_task = asyncio.create_task(rotation_worker(bot))
-    polling = asyncio.create_task(dp.start_polling(bot, handle_signals=False))
-    shutdown = asyncio.create_task(stop_event.wait())
-    heartbeat = asyncio.create_task(watch_lease(lease))
+    rotation_wake, manual_wake = asyncio.Event(), asyncio.Event()
+    owner = uuid4().hex
+    tasks = []
+    # Only wait on the legacy advisory lock during the first rollout, so this
+    # version cannot overlap the old (advisory-lock-only) worker. Never keep
+    # an advisory-lock session open while idle on Neon.
     try:
-        done, _ = await asyncio.wait([polling, shutdown, heartbeat], return_when=asyncio.FIRST_COMPLETED)
+        legacy = await acquire_worker_lease(database_url, stop_event)
+        retrying = False
+        try:
+            if await dbcall('get', 'durable_worker_enabled') != '1':
+                await acquire_durable_lease(owner, stop_event)
+                await dbcall('set', 'durable_worker_enabled', '1')
+            else:
+                retrying = True
+        finally:
+            await legacy.close()
+        if retrying:
+            await acquire_durable_lease(owner, stop_event)
+
+        await dbcall('recover_deliveries')
+        task = asyncio.create_task(worker(bot))
+        rotation_task = asyncio.create_task(rotation_worker(bot))
+        polling = asyncio.create_task(dp.start_polling(bot, handle_signals=False, close_bot_session=False))
+        shutdown = asyncio.create_task(stop_event.wait())
+        heartbeat = asyncio.create_task(watch_lease(owner))
+        tasks = [task, rotation_task, polling, shutdown, heartbeat]
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         for finished in done:
             if finished is not shutdown:
                 finished.result()
     finally:
-        for running in (task, rotation_task, polling, shutdown, heartbeat):
+        # Stop intake and new claims before releasing ownership.
+        for running in tasks:
             running.cancel()
-        await asyncio.gather(task, rotation_task, polling, shutdown, heartbeat, return_exceptions=True)
-        await lease.close()
-        await asyncio.to_thread(store.close)
-        await bot.session.close()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        active_updates = list(update_tasks)
+        for active in active_updates:
+            active.cancel()
+        await asyncio.gather(*active_updates, return_exceptions=True)
+        try:
+            # Keep the transaction fence enabled for any executor work that
+            # outlived cancellation. It must not run as an unowned worker.
+            if store.lease_owner == owner:
+                await dbcall('release_lease', owner)
+        except LeaseLost:
+            logging.info('Worker lease already expired during shutdown.')
+        finally:
+            await asyncio.to_thread(store.close)
+            await bot.session.close()
 
 
 if __name__ == '__main__':

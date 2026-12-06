@@ -9,6 +9,10 @@ DEFAULT_MESSAGE = 'Get XAUUSD Daily 5-8 Free Signals Free Available Join Now �
 REVERSE_MESSAGE = '{name}, DON’T MISS OUT AGAIN! 🔥\n\nThe DREW FX community is active with exclusive signals, and the session is still ongoing. Join now and stay up to date with everything!'
 
 
+class LeaseLost(RuntimeError):
+    pass
+
+
 def schema(postgres=False):
     identity = 'BIGSERIAL PRIMARY KEY' if postgres else 'INTEGER PRIMARY KEY AUTOINCREMENT'
     binary = 'BYTEA' if postgres else 'BLOB'
@@ -17,6 +21,8 @@ def schema(postgres=False):
         id BIGINT PRIMARY KEY, username TEXT, first_name TEXT, last_name TEXT,
         language_code TEXT, first_seen TEXT, last_seen TEXT, active INTEGER DEFAULT 1)''',
         'CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)',
+        '''CREATE TABLE IF NOT EXISTS worker_lease (
+        slot INTEGER PRIMARY KEY, owner TEXT NOT NULL, expires BIGINT NOT NULL)''',
         'CREATE TABLE IF NOT EXISTS handled_updates (id BIGINT PRIMARY KEY, seen_at BIGINT)',
         f'''CREATE TABLE IF NOT EXISTS campaigns (id {identity}, text TEXT,
         source_chat BIGINT, source_message BIGINT, cancelled INTEGER DEFAULT 0)''',
@@ -41,6 +47,7 @@ class Storage:
         self.lock = RLock()
         self.depth = 0
         self.path = path
+        self.lease_owner = None
         if self.postgres:
             self.db = self.connect()
         else:
@@ -76,11 +83,39 @@ class Storage:
             try:
                 if outer:
                     with (self.db.transaction() if self.postgres else self.db):
+                        if self.lease_owner:
+                            suffix = ' FOR SHARE' if self.postgres else ''
+                            row = self.execute(
+                                'SELECT owner FROM worker_lease WHERE slot=1 AND owner=?'
+                                ' AND expires > ' + self.db_time + suffix,
+                                (self.lease_owner,)).fetchone()
+                            if row is None:
+                                raise LeaseLost('Drew Academy worker lease expired or changed')
                         yield
                 else:
                     yield
             finally:
                 self.depth -= 1
+
+    @property
+    def db_time(self):
+        return ('CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp())) AS BIGINT)'
+                if self.postgres else "CAST(strftime('%s','now') AS INTEGER)")
+
+    def acquire_lease(self, owner, ttl):
+        return self.execute(f'''INSERT INTO worker_lease(slot,owner,expires)
+            VALUES(1,?,{self.db_time}+?) ON CONFLICT(slot) DO UPDATE SET
+            owner=excluded.owner,expires=excluded.expires
+            WHERE worker_lease.expires<={self.db_time} RETURNING owner''',
+            (owner,ttl)).fetchone() is not None
+
+    def renew_lease(self, owner, ttl):
+        return self.execute(f'''UPDATE worker_lease SET expires={self.db_time}+?
+            WHERE slot=1 AND owner=? AND expires>{self.db_time} RETURNING owner''',
+            (ttl,owner)).fetchone() is not None
+
+    def release_lease(self, owner):
+        self.execute('DELETE FROM worker_lease WHERE slot=1 AND owner=?', (owner,))
 
     def execute(self, sql, args=()):
         return self.db.execute(sql.replace('?', '%s') if self.postgres else sql, args)
@@ -260,22 +295,29 @@ class Storage:
         from rotation import ROTATION_INTERVAL_SECONDS
         with self.transaction():
             self.execute("UPDATE deliveries SET status='pending' WHERE status='sending'")
+            batch, count = self.rotation_source()
+            if batch and count:
+                self.execute("""UPDATE rotations SET status='completed'
+                    WHERE status='sending' AND step>=?""", (count-1,))
             self.execute("""UPDATE rotations SET step=MOD(step+1, ?),
                 due_at=?,status='pending' WHERE status='sending'""",
-                (max(1, self.rotation_source()[1]), int(time.time()) + ROTATION_INTERVAL_SECONDS))
+                (max(1, count), int(time.time()) + ROTATION_INTERVAL_SECONDS))
 
-    def next_rotation(self, now=None):
+    def next_rotation(self, now=None, include_future=False):
         import time
         now = int(time.time() if now is None else now)
         with self.transaction():
             campaign = self.get('rotation_campaign')
             if self.get('mode') != 'redirect' or not campaign or not self.rotation_source()[1]:
                 return None
-            row = self.execute("""SELECT r.user_id,r.campaign,r.step,r.due_at,u.first_name
+            sql = """SELECT r.user_id,r.campaign,r.step,r.due_at,u.first_name
                 FROM rotations r JOIN users u ON u.id=r.user_id
-                WHERE r.status='pending' AND r.campaign=? AND r.due_at<=?
-                  AND u.active=1 ORDER BY r.due_at,r.user_id LIMIT 1""",
-                (int(campaign), now)).fetchone()
+                WHERE r.status='pending' AND r.campaign=? AND u.active=1"""
+            args = (int(campaign),)
+            if not include_future:
+                sql += ' AND r.due_at<=?'
+                args += (now,)
+            row = self.execute(sql + ' ORDER BY r.due_at,r.user_id LIMIT 1', args).fetchone()
             return dict(row) if row else None
 
     def claim_rotation(self, campaign, user_id, step, now=None):
@@ -297,9 +339,15 @@ class Storage:
         now = int(time.time() if now is None else now)
         with self.transaction():
             if status == 'sent':
-                self.execute("""UPDATE rotations SET step=?,due_at=?,status='pending'
-                    WHERE user_id=? AND campaign=? AND step=? AND status='sending'""",
-                    ((step+1) % max(1, self.rotation_source()[1]), now+ROTATION_INTERVAL_SECONDS, user_id, campaign, step))
+                batch, count = self.rotation_source()
+                if batch and count and step + 1 >= count:
+                    self.execute("""UPDATE rotations SET status='completed'
+                        WHERE user_id=? AND campaign=? AND step=? AND status='sending'""",
+                        (user_id, campaign, step))
+                else:
+                    self.execute("""UPDATE rotations SET step=?,due_at=?,status='pending'
+                        WHERE user_id=? AND campaign=? AND step=? AND status='sending'""",
+                        ((step+1) % max(1, count), now+ROTATION_INTERVAL_SECONDS, user_id, campaign, step))
             elif status == 'pending':
                 self.execute("""UPDATE rotations SET due_at=?,status='pending'
                     WHERE user_id=? AND campaign=? AND step=? AND status='sending'""",
